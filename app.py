@@ -78,38 +78,6 @@ def extract_clean_slides(video_path, out_dir):
     cap.release()
     return slide_images
 
-def download_video_bypass(url, video_path):
-    # Alag-alag YouTube mobile/TV clients try karega taaki bot check bypass ho
-    client_profiles = [
-        ["android", "web"],
-        ["ios", "web"],
-        ["tv_embedded", "mediaconnect"],
-    ]
-    last_err = None
-    for clients in client_profiles:
-        try:
-            ydl_opts = {
-                "format": "best[height<=480][ext=mp4]/best[height<=480]/best",
-                "outtmpl": video_path,
-                "quiet": True,
-                "noplaylist": True,
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": clients,
-                        "player_skip": ["webpage", "configs"],
-                    }
-                },
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
-            if os.path.exists(video_path) and os.path.getsize(video_path) > 10000:
-                return
-        except Exception as e:
-            last_err = e
-            if os.path.exists(video_path):
-                os.remove(video_path)
-    raise Exception(str(last_err))
-
 @app.get("/")
 def home():
     return {"status": "MeetPDF Backend Running"}
@@ -119,7 +87,14 @@ def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
     temp_dir = tempfile.mkdtemp()
     try:
         video_path = os.path.join(temp_dir, "lecture.mp4")
-        download_video_bypass(req.url, video_path)
+        ydl_opts = {
+            "format": "best[height<=480][ext=mp4]/best[height<=480]/best",
+            "outtmpl": video_path,
+            "quiet": True,
+            "noplaylist": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([req.url])
 
         slides = extract_clean_slides(video_path, temp_dir)
         if not slides:
