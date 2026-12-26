@@ -1,6 +1,9 @@
 import os
+import re
 import tempfile
 import shutil
+import urllib.request
+import json
 import cv2
 import numpy as np
 import yt_dlp
@@ -21,6 +24,18 @@ app.add_middleware(
 
 class VideoRequest(BaseModel):
     url: str
+
+def extract_video_id(url: str):
+    patterns = [
+        r"(?:v=|\/)([0-9A-Za-z_-]{11}).*",
+        r"youtu\.be\/([0-9A-Za-z_-]{11})",
+        r"shorts\/([0-9A-Za-z_-]{11})"
+    ]
+    for p in patterns:
+        m = re.search(p, url)
+        if m:
+            return m.group(1)
+    return None
 
 def clean_to_white_page(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -78,23 +93,88 @@ def extract_clean_slides(video_path, out_dir):
     cap.release()
     return slide_images
 
+def download_via_mirrors(video_id: str, url: str, video_path: str):
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"}
+
+    # Step 1: Piped API Instances se direct MP4 stream nikalna (No YouTube Bot Block)
+    piped_apis = [
+        "https://pipedapi.kavin.rocks",
+        "https://pipedapi.tokhmi.xyz",
+        "https://pipedapi.moomoo.me",
+        "https://api.piped.yt",
+        "https://pipedapi.adminforge.de"
+    ]
+
+    for api in piped_apis:
+        try:
+            req = urllib.request.Request(f"{api}/streams/{video_id}", headers=headers)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode())
+                streams = data.get("videoStreams", [])
+                # 360p ya 480p MP4 stream dhundo (fast download + clear text)
+                mp4_streams = [s for s in streams if s.get("format") == "MPEG_4" and s.get("url")]
+                if not mp4_streams:
+                    mp4_streams = [s for s in streams if s.get("url")]
+                if mp4_streams:
+                    # Medium quality pick karo
+                    chosen = sorted(mp4_streams, key=lambda x: int(str(x.get("quality", "360")).replace("p", "") or 360))[0]
+                    v_req = urllib.request.Request(chosen["url"], headers=headers)
+                    with urllib.request.urlopen(v_req, timeout=60) as v_resp, open(video_path, "wb") as f:
+                        shutil.copyfileobj(v_resp, f)
+                    if os.path.exists(video_path) and os.path.getsize(video_path) > 50000:
+                        return
+        except Exception:
+            if os.path.exists(video_path):
+                os.remove(video_path)
+
+    # Step 2: Invidious API Instances fallback
+    invidious_apis = [
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://yewtu.be"
+    ]
+    for inv in invidious_apis:
+        try:
+            req = urllib.request.Request(f"{inv}/api/v1/videos/{video_id}", headers=headers)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode())
+                formats = data.get("formatStreams", [])
+                if formats:
+                    stream_url = formats[0].get("url")
+                    if stream_url:
+                        v_req = urllib.request.Request(stream_url, headers=headers)
+                        with urllib.request.urlopen(v_req, timeout=60) as v_resp, open(video_path, "wb") as f:
+                            shutil.copyfileobj(v_resp, f)
+                        if os.path.exists(video_path) and os.path.getsize(video_path) > 50000:
+                            return
+        except Exception:
+            if os.path.exists(video_path):
+                os.remove(video_path)
+
+    # Step 3: Last fallback yt-dlp
+    ydl_opts = {
+        "format": "best[height<=480][ext=mp4]/best[height<=480]/best",
+        "outtmpl": video_path,
+        "quiet": True,
+        "noplaylist": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
+
 @app.get("/")
 def home():
     return {"status": "MeetPDF Backend Running"}
 
 @app.post("/generate-pdf")
 def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
+    video_id = extract_video_id(req.url)
+    if not video_id:
+        raise HTTPException(status_code=400, detail="Invalid YouTube URL.")
+
     temp_dir = tempfile.mkdtemp()
     try:
         video_path = os.path.join(temp_dir, "lecture.mp4")
-        ydl_opts = {
-            "format": "best[height<=480][ext=mp4]/best[height<=480]/best",
-            "outtmpl": video_path,
-            "quiet": True,
-            "noplaylist": True,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([req.url])
+        download_via_mirrors(video_id, req.url, video_path)
 
         slides = extract_clean_slides(video_path, temp_dir)
         if not slides:
