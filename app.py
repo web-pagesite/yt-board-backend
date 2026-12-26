@@ -24,13 +24,10 @@ class VideoRequest(BaseModel):
 
 def clean_to_white_page(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    # Agar dark/black/green board hai toh invert karke white page banao
     if np.mean(gray) < 125:
         gray = cv2.bitwise_not(gray)
-    # Contrast aur crisp ink cleanup
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
     enhanced = clahe.apply(gray)
-    # Background ko pure white (#FFFFFF) karne ke liye soft threshold
     _, clean = cv2.threshold(enhanced, 200, 255, cv2.THRESH_TRUNC)
     clean = cv2.normalize(clean, None, 0, 255, cv2.NORM_MINMAX)
     return clean
@@ -39,7 +36,7 @@ def extract_clean_slides(video_path, out_dir):
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    step = int(fps * 3)  # Har 3 second par scan
+    step = int(fps * 3)
 
     buffer_frames = []
     slide_images = []
@@ -56,9 +53,7 @@ def extract_clean_slides(video_path, out_dir):
 
         if prev_small is not None:
             diff = np.mean(cv2.absdiff(prev_small, small))
-            # Slide change detect hua (> 16 pixel change)
             if diff > 16.0 and len(buffer_frames) >= 2:
-                # Pichhle 4-5 frames ka median lekar hilta hua teacher hatao
                 stack = np.stack(buffer_frames[-5:], axis=0)
                 clean_board = np.median(stack, axis=0).astype(np.uint8)
                 white_page = clean_to_white_page(clean_board)
@@ -72,7 +67,6 @@ def extract_clean_slides(video_path, out_dir):
             buffer_frames.pop(0)
         prev_small = small
 
-    # Aakhiri slide bhi save karo
     if len(buffer_frames) >= 1:
         stack = np.stack(buffer_frames[-5:], axis=0)
         clean_board = np.median(stack, axis=0).astype(np.uint8)
@@ -84,23 +78,48 @@ def extract_clean_slides(video_path, out_dir):
     cap.release()
     return slide_images
 
+def download_video_bypass(url, video_path):
+    # Alag-alag YouTube mobile/TV clients try karega taaki bot check bypass ho
+    client_profiles = [
+        ["android", "web"],
+        ["ios", "web"],
+        ["tv_embedded", "mediaconnect"],
+    ]
+    last_err = None
+    for clients in client_profiles:
+        try:
+            ydl_opts = {
+                "format": "best[height<=480][ext=mp4]/best[height<=480]/best",
+                "outtmpl": video_path,
+                "quiet": True,
+                "noplaylist": True,
+                "extractor_args": {
+                    "youtube": {
+                        "player_client": clients,
+                        "player_skip": ["webpage", "configs"],
+                    }
+                },
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+            if os.path.exists(video_path) and os.path.getsize(video_path) > 10000:
+                return
+        except Exception as e:
+            last_err = e
+            if os.path.exists(video_path):
+                os.remove(video_path)
+    raise Exception(str(last_err))
+
 @app.get("/")
 def home():
-    return {"status": "YT Board PDF Engine Running"}
+    return {"status": "MeetPDF Backend Running"}
 
 @app.post("/generate-pdf")
 def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
     temp_dir = tempfile.mkdtemp()
     try:
         video_path = os.path.join(temp_dir, "lecture.mp4")
-        ydl_opts = {
-            "format": "best[height<=480][ext=mp4]/best[height<=480]",
-            "outtmpl": video_path,
-            "quiet": True,
-            "noplaylist": True,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([req.url])
+        download_video_bypass(req.url, video_path)
 
         slides = extract_clean_slides(video_path, temp_dir)
         if not slides:
@@ -114,13 +133,12 @@ def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
             pdf.set_text_color(120, 120, 120)
             pdf.text(265, 203, f"Page {idx + 1}")
 
-        pdf_path = os.path.join(temp_dir, "Lecture_White_Notes.pdf")
+        pdf_path = os.path.join(temp_dir, "MeetPDF_White_Notes.pdf")
         pdf.output(pdf_path)
 
         background_tasks.add_task(shutil.rmtree, temp_dir, True)
-        return FileResponse(pdf_path, media_type="application/pdf", filename="Lecture_White_Notes.pdf")
+        return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_White_Notes.pdf")
 
     except Exception as e:
         shutil.rmtree(temp_dir, True)
         raise HTTPException(status_code=500, detail=str(e))
-        
