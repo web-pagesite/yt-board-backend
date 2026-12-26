@@ -23,98 +23,95 @@ app.add_middleware(
 class VideoRequest(BaseModel):
     url: str
 
-def get_board_signature(frame):
-    # Top-left & center board signature ignoring edges where teacher stands
+def get_header_signature(frame):
+    # Top 22% strip (Title/Heading area) - teacher never blocks the very top!
     h, w = frame.shape[:2]
-    crop = frame[int(h*0.08):int(h*0.92), int(w*0.05):int(w*0.85)]
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    small = cv2.resize(gray, (128, 72))
-    _, binary = cv2.threshold(small, 190, 255, cv2.THRESH_BINARY)
-    return binary
+    top = frame[int(h * 0.03):int(h * 0.22), int(w * 0.04):int(w * 0.88)]
+    gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (160, 40))
+    return cv2.GaussianBlur(small, (5, 5), 0)
 
-def pick_cleanest_coloured_frame(group_frames):
-    # Pick the frame near the end of the slide (when all notes are written)
-    # that has the LEAST teacher overlap (highest clean white board area + least motion)
-    if len(group_frames) == 1:
+def teacher_presence_score(frame):
+    # Lower score = LESS teacher in front of board (teacher standing aside)
+    h, w = frame.shape[:2]
+    # Center & lower-middle region where teacher stands when blocking board
+    roi = frame[int(h * 0.22):int(h * 0.95), int(w * 0.12):int(w * 0.85)]
+
+    # 1. Detect human skin tones in YCrCb space
+    ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
+    skin_mask = cv2.inRange(ycrcb, (0, 133, 77), (255, 173, 127))
+    skin_ratio = np.mean(skin_mask > 0)
+
+    # 2. Detect heavy clothing texture/stripes vs flat board background
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    lap_var = cv2.Laplacian(gray, cv2.CV_64F).var() / 1000.0
+
+    return (skin_ratio * 25.0) + lap_var
+
+def pick_best_single_slide(group_frames):
+    n = len(group_frames)
+    if n == 1:
         return group_frames[0]
 
-    # Focus on the second half of the slide's duration so all handwritten notes are complete
-    candidates = group_frames[len(group_frames)//2:] if len(group_frames) >= 4 else group_frames
+    # Look at second half of slide (when teacher has finished writing notes)
+    start_idx = max(0, n // 2)
+    candidates = group_frames[start_idx:]
 
     best_frame = candidates[-1]
-    best_score = -1e9
+    best_score = 1e9
 
-    for idx, f in enumerate(candidates):
-        h, w = f.shape[:2]
-        # Check center-to-left writing zone (where teacher blocks text when standing in front)
-        zone = f[int(h*0.12):int(h*0.90), int(w*0.05):int(w*0.82)]
-        gray = cv2.cvtColor(zone, cv2.COLOR_BGR2GRAY)
-        # Clean white slide has high bright pixel ratio; teacher's clothes/hair add dark blobs
-        white_ratio = np.mean(gray > 205)
+    for i, f in enumerate(candidates):
+        t_score = teacher_presence_score(f)
+        # Slight bonus for later frames so complete handwritten notes are captured
+        recency_bonus = (i / max(1, len(candidates))) * 0.35
+        total_penalty = t_score - recency_bonus
 
-        # Check stability compared to neighbor frame (teacher standing still vs moving)
-        motion_penalty = 0.0
-        if idx > 0:
-            prev_z = candidates[idx - 1][int(h*0.12):int(h*0.90), int(w*0.05):int(w*0.82)]
-            motion_penalty = np.mean(cv2.absdiff(zone, prev_z)) / 255.0
-
-        # Slight preference for later frames so final annotations are included
-        recency_bonus = (idx / max(1, len(candidates))) * 0.08
-        score = white_ratio - (motion_penalty * 1.5) + recency_bonus
-
-        if score > best_score:
-            best_score = score
+        if total_penalty < best_score:
+            best_score = total_penalty
             best_frame = f
 
     return best_frame
 
-def extract_unique_coloured_slides(frames, out_dir):
+def extract_one_clean_page_per_slide(frames, out_dir):
     if not frames:
         return []
 
-    slide_groups = []
-    current_group = [frames[0]]
-    base_sig = get_board_signature(frames[0])
+    # Step 1: Group all frames belonging to the SAME slide using top-header stability
+    groups = []
+    curr_group = [frames[0]]
+    curr_hdr = get_header_signature(frames[0])
 
     for f in frames[1:]:
-        sig = get_board_signature(f)
-        # Measure major slide change (new PowerPoint slide / page clear)
-        diff_ratio = np.mean(cv2.absdiff(base_sig, sig)) / 255.0
+        hdr = get_header_signature(f)
+        diff = np.mean(cv2.absdiff(curr_hdr, hdr))
 
-        if diff_ratio > 0.16:
-            # Slide changed! Save previous slide group if it lasted at least 2 frames
-            if len(current_group) >= 2:
-                slide_groups.append(current_group)
-            current_group = [f]
-            base_sig = sig
+        if diff > 14.0:
+            if len(curr_group) >= 2:
+                groups.append(curr_group)
+            curr_group = [f]
+            curr_hdr = hdr
         else:
-            current_group.append(f)
+            curr_group.append(f)
 
-    if len(current_group) >= 2:
-        slide_groups.append(current_group)
+    if len(curr_group) >= 2:
+        groups.append(curr_group)
 
-    # Deduplicate similar slides & save 1 crisp COLOURED image per slide
+    # Step 2: Pick ONLY ONE cleanest teacher-aside COLOURED frame per group
     saved_paths = []
-    saved_sigs = []
+    saved_hdrs = []
 
-    for grp in slide_groups:
-        best = pick_cleanest_coloured_frame(grp)
-        sig = get_board_signature(best)
+    for grp in groups:
+        best = pick_best_single_slide(grp)
+        hdr = get_header_signature(best)
 
-        # Skip if already captured a nearly identical slide
-        is_dup = False
-        for prev_s in saved_sigs:
-            if (np.mean(cv2.absdiff(prev_s, sig)) / 255.0) < 0.09:
-                is_dup = True
-                break
-        if is_dup:
+        # Final safety check: skip if same slide header already saved
+        if any(np.mean(cv2.absdiff(prev_h, hdr)) < 11.0 for prev_h in saved_hdrs):
             continue
 
-        # Light sharpness & brightness polish while keeping 100% original colours
         img_path = os.path.join(out_dir, f"slide_{len(saved_paths):03d}.jpg")
         cv2.imwrite(img_path, best, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         saved_paths.append(img_path)
-        saved_sigs.append(sig)
+        saved_hdrs.append(hdr)
 
     return saved_paths
 
@@ -124,9 +121,54 @@ def make_pdf(slide_paths: List[str], out_pdf: str):
         pdf.add_page()
         pdf.image(img, x=5, y=5, w=287, h=192)
         pdf.set_font("Helvetica", size=9)
-        pdf.set_text_color(100, 100, 100)
+        pdf.set_text_color(110, 110, 110)
         pdf.text(265, 203, f"Page {idx + 1}")
     pdf.output(out_pdf)
+
+def download_youtube_video(url: str, temp_dir: str):
+    out_tmpl = os.path.join(temp_dir, "lecture.%(ext)s")
+    cookies_txt = os.getenv("YT_COOKIES", "").strip()
+    cookie_file = None
+    if cookies_txt:
+        cookie_file = os.path.join(temp_dir, "cookies.txt")
+        with open(cookie_file, "w", encoding="utf-8") as f:
+            f.write(cookies_txt)
+
+    # Strategy 1: Cookieless mobile clients (often bypasses US datacenter format lock)
+    attempts = [
+        {
+            "outtmpl": out_tmpl,
+            "quiet": True,
+            "noplaylist": True,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "ios"]}},
+        },
+        {
+            "outtmpl": out_tmpl,
+            "quiet": True,
+            "noplaylist": True,
+            "cookiefile": cookie_file,
+            "js_runtimes": {"node": {}},
+            "remote_components": ["ejs:github"],
+        }
+    ]
+
+    last_err = None
+    for opts in attempts:
+        if "cookiefile" in opts and not opts["cookiefile"]:
+            continue
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            files = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) if f.startswith("lecture.")]
+            if files:
+                return files[0]
+        except Exception as e:
+            last_err = e
+
+    raise HTTPException(
+        status_code=500,
+        detail=f"YouTube server ne is video ko block kiya hai ({str(last_err)[:90]}). Kripya Option 2 (Gallery Video) use karein!"
+    )
 
 @app.get("/")
 def home():
@@ -136,33 +178,9 @@ def home():
 def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
     temp_dir = tempfile.mkdtemp()
     try:
-        out_tmpl = os.path.join(temp_dir, "lecture.%(ext)s")
-        cookies_txt = os.getenv("YT_COOKIES", "").strip()
-        cookie_file = None
+        video_file = download_youtube_video(req.url, temp_dir)
 
-        if cookies_txt:
-            cookie_file = os.path.join(temp_dir, "cookies.txt")
-            with open(cookie_file, "w", encoding="utf-8") as f:
-                f.write(cookies_txt)
-
-        ydl_opts = {
-            "outtmpl": out_tmpl,
-            "quiet": True,
-            "noplaylist": True,
-            "js_runtimes": {"node": {}},
-            "remote_components": ["ejs:github"],
-        }
-        if cookie_file:
-            ydl_opts["cookiefile"] = cookie_file
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([req.url])
-
-        video_files = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) if f.startswith("lecture.")]
-        if not video_files:
-            raise HTTPException(status_code=500, detail="Video download nahi ho paya.")
-
-        cap = cv2.VideoCapture(video_files[0])
+        cap = cv2.VideoCapture(video_file)
         fps = cap.get(cv2.CAP_PROP_FPS) or 25
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         step = int(fps * 3)
@@ -175,7 +193,7 @@ def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
             frames.append(frame)
         cap.release()
 
-        slides = extract_unique_coloured_slides(frames, temp_dir)
+        slides = extract_one_clean_page_per_slide(frames, temp_dir)
         if not slides:
             raise HTTPException(status_code=400, detail="Koi clear board slide detect nahi hui.")
 
@@ -184,6 +202,9 @@ def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
         background_tasks.add_task(shutil.rmtree, temp_dir, True)
         return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_Coloured_Notes.pdf")
 
+    except HTTPException:
+        shutil.rmtree(temp_dir, True)
+        raise
     except Exception as e:
         shutil.rmtree(temp_dir, True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -200,7 +221,7 @@ async def frames_pdf(background_tasks: BackgroundTasks, files: List[UploadFile] 
             if frame is not None:
                 frames.append(frame)
 
-        slide_images = extract_unique_coloured_slides(frames, temp_dir)
+        slide_images = extract_one_clean_page_per_slide(frames, temp_dir)
         if not slide_images:
             raise HTTPException(status_code=400, detail="Video mein koi clear board slide nahi mili.")
 
