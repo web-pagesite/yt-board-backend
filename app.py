@@ -1,14 +1,11 @@
 import os
-import re
 import tempfile
 import shutil
-import urllib.request
-import json
 import cv2
 import numpy as np
 import yt_dlp
 from fpdf import FPDF
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -24,18 +21,6 @@ app.add_middleware(
 
 class VideoRequest(BaseModel):
     url: str
-
-def extract_video_id(url: str):
-    patterns = [
-        r"(?:v=|\/)([0-9A-Za-z_-]{11}).*",
-        r"youtu\.be\/([0-9A-Za-z_-]{11})",
-        r"shorts\/([0-9A-Za-z_-]{11})"
-    ]
-    for p in patterns:
-        m = re.search(p, url)
-        if m:
-            return m.group(1)
-    return None
 
 def clean_to_white_page(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -93,73 +78,22 @@ def extract_clean_slides(video_path, out_dir):
     cap.release()
     return slide_images
 
-def download_via_mirrors(video_id: str, url: str, video_path: str):
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"}
+def build_pdf_from_video(video_path: str, temp_dir: str):
+    slides = extract_clean_slides(video_path, temp_dir)
+    if not slides:
+        raise HTTPException(status_code=400, detail="Koi board slide detect nahi hui.")
 
-    # Step 1: Piped API Instances se direct MP4 stream nikalna (No YouTube Bot Block)
-    piped_apis = [
-        "https://pipedapi.kavin.rocks",
-        "https://pipedapi.tokhmi.xyz",
-        "https://pipedapi.moomoo.me",
-        "https://api.piped.yt",
-        "https://pipedapi.adminforge.de"
-    ]
+    pdf = FPDF(orientation="L", unit="mm", format="A4")
+    for idx, img in enumerate(slides):
+        pdf.add_page()
+        pdf.image(img, x=5, y=5, w=287, h=192)
+        pdf.set_font("Helvetica", size=9)
+        pdf.set_text_color(120, 120, 120)
+        pdf.text(265, 203, f"Page {idx + 1}")
 
-    for api in piped_apis:
-        try:
-            req = urllib.request.Request(f"{api}/streams/{video_id}", headers=headers)
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode())
-                streams = data.get("videoStreams", [])
-                # 360p ya 480p MP4 stream dhundo (fast download + clear text)
-                mp4_streams = [s for s in streams if s.get("format") == "MPEG_4" and s.get("url")]
-                if not mp4_streams:
-                    mp4_streams = [s for s in streams if s.get("url")]
-                if mp4_streams:
-                    # Medium quality pick karo
-                    chosen = sorted(mp4_streams, key=lambda x: int(str(x.get("quality", "360")).replace("p", "") or 360))[0]
-                    v_req = urllib.request.Request(chosen["url"], headers=headers)
-                    with urllib.request.urlopen(v_req, timeout=60) as v_resp, open(video_path, "wb") as f:
-                        shutil.copyfileobj(v_resp, f)
-                    if os.path.exists(video_path) and os.path.getsize(video_path) > 50000:
-                        return
-        except Exception:
-            if os.path.exists(video_path):
-                os.remove(video_path)
-
-    # Step 2: Invidious API Instances fallback
-    invidious_apis = [
-        "https://inv.nadeko.net",
-        "https://invidious.nerdvpn.de",
-        "https://yewtu.be"
-    ]
-    for inv in invidious_apis:
-        try:
-            req = urllib.request.Request(f"{inv}/api/v1/videos/{video_id}", headers=headers)
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode())
-                formats = data.get("formatStreams", [])
-                if formats:
-                    stream_url = formats[0].get("url")
-                    if stream_url:
-                        v_req = urllib.request.Request(stream_url, headers=headers)
-                        with urllib.request.urlopen(v_req, timeout=60) as v_resp, open(video_path, "wb") as f:
-                            shutil.copyfileobj(v_resp, f)
-                        if os.path.exists(video_path) and os.path.getsize(video_path) > 50000:
-                            return
-        except Exception:
-            if os.path.exists(video_path):
-                os.remove(video_path)
-
-    # Step 3: Last fallback yt-dlp
-    ydl_opts = {
-        "format": "best[height<=480][ext=mp4]/best[height<=480]/best",
-        "outtmpl": video_path,
-        "quiet": True,
-        "noplaylist": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    pdf_path = os.path.join(temp_dir, "MeetPDF_White_Notes.pdf")
+    pdf.output(pdf_path)
+    return pdf_path
 
 @app.get("/")
 def home():
@@ -167,33 +101,48 @@ def home():
 
 @app.post("/generate-pdf")
 def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
-    video_id = extract_video_id(req.url)
-    if not video_id:
-        raise HTTPException(status_code=400, detail="Invalid YouTube URL.")
-
     temp_dir = tempfile.mkdtemp()
     try:
         video_path = os.path.join(temp_dir, "lecture.mp4")
-        download_via_mirrors(video_id, req.url, video_path)
+        cookies_txt = os.getenv("YT_COOKIES", "").strip()
+        cookie_file = None
 
-        slides = extract_clean_slides(video_path, temp_dir)
-        if not slides:
-            raise HTTPException(status_code=400, detail="Koi board slide detect nahi hui.")
+        if cookies_txt:
+            cookie_file = os.path.join(temp_dir, "cookies.txt")
+            with open(cookie_file, "w", encoding="utf-8") as f:
+                f.write(cookies_txt)
 
-        pdf = FPDF(orientation="L", unit="mm", format="A4")
-        for idx, img in enumerate(slides):
-            pdf.add_page()
-            pdf.image(img, x=5, y=5, w=287, h=192)
-            pdf.set_font("Helvetica", size=9)
-            pdf.set_text_color(120, 120, 120)
-            pdf.text(265, 203, f"Page {idx + 1}")
+        ydl_opts = {
+            "format": "best[height<=480][ext=mp4]/best[height<=480]/best",
+            "outtmpl": video_path,
+            "quiet": True,
+            "noplaylist": True,
+        }
+        if cookie_file:
+            ydl_opts["cookiefile"] = cookie_file
 
-        pdf_path = os.path.join(temp_dir, "MeetPDF_White_Notes.pdf")
-        pdf.output(pdf_path)
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([req.url])
 
+        pdf_path = build_pdf_from_video(video_path, temp_dir)
         background_tasks.add_task(shutil.rmtree, temp_dir, True)
         return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_White_Notes.pdf")
 
+    except Exception as e:
+        shutil.rmtree(temp_dir, True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/upload-pdf")
+async def upload_pdf(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+    temp_dir = tempfile.mkdtemp()
+    try:
+        video_path = os.path.join(temp_dir, "uploaded.mp4")
+        with open(video_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+
+        pdf_path = build_pdf_from_video(video_path, temp_dir)
+        background_tasks.add_task(shutil.rmtree, temp_dir, True)
+        return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_White_Notes.pdf")
     except Exception as e:
         shutil.rmtree(temp_dir, True)
         raise HTTPException(status_code=500, detail=str(e))
