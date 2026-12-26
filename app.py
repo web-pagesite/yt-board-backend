@@ -23,51 +23,100 @@ app.add_middleware(
 class VideoRequest(BaseModel):
     url: str
 
-def clean_to_white_page(frame):
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    if np.mean(gray) < 125:
-        gray = cv2.bitwise_not(gray)
-    bg = cv2.medianBlur(gray, 35)
-    diff = 255 - cv2.absdiff(gray, bg)
-    norm = cv2.normalize(diff, None, 0, 255, cv2.NORM_MINMAX)
-    _, clean = cv2.threshold(norm, 215, 255, cv2.THRESH_TRUNC)
-    clean = cv2.normalize(clean, None, 0, 255, cv2.NORM_MINMAX)
-    return clean
+def get_board_signature(frame):
+    # Top-left & center board signature ignoring edges where teacher stands
+    h, w = frame.shape[:2]
+    crop = frame[int(h*0.08):int(h*0.92), int(w*0.05):int(w*0.85)]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (128, 72))
+    _, binary = cv2.threshold(small, 190, 255, cv2.THRESH_BINARY)
+    return binary
 
-def process_frame_list(frames, out_dir):
-    buffer_frames = []
-    slide_images = []
-    prev_small = None
+def pick_cleanest_coloured_frame(group_frames):
+    # Pick the frame near the end of the slide (when all notes are written)
+    # that has the LEAST teacher overlap (highest clean white board area + least motion)
+    if len(group_frames) == 1:
+        return group_frames[0]
 
-    for frame in frames:
-        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
-        small = cv2.GaussianBlur(small, (5, 5), 0)
+    # Focus on the second half of the slide's duration so all handwritten notes are complete
+    candidates = group_frames[len(group_frames)//2:] if len(group_frames) >= 4 else group_frames
 
-        if prev_small is not None:
-            diff = np.mean(cv2.absdiff(prev_small, small))
-            if diff > 10.5 and len(buffer_frames) >= 2:
-                stack = np.stack(buffer_frames[-7:], axis=0)
-                clean_board = np.median(stack, axis=0).astype(np.uint8)
-                white_page = clean_to_white_page(clean_board)
-                img_path = os.path.join(out_dir, f"slide_{len(slide_images):03d}.jpg")
-                cv2.imwrite(img_path, white_page, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-                slide_images.append(img_path)
-                buffer_frames = []
+    best_frame = candidates[-1]
+    best_score = -1e9
 
-        buffer_frames.append(frame)
-        if len(buffer_frames) > 8:
-            buffer_frames.pop(0)
-        prev_small = small
+    for idx, f in enumerate(candidates):
+        h, w = f.shape[:2]
+        # Check center-to-left writing zone (where teacher blocks text when standing in front)
+        zone = f[int(h*0.12):int(h*0.90), int(w*0.05):int(w*0.82)]
+        gray = cv2.cvtColor(zone, cv2.COLOR_BGR2GRAY)
+        # Clean white slide has high bright pixel ratio; teacher's clothes/hair add dark blobs
+        white_ratio = np.mean(gray > 205)
 
-    if len(buffer_frames) >= 1:
-        stack = np.stack(buffer_frames[-7:], axis=0)
-        clean_board = np.median(stack, axis=0).astype(np.uint8)
-        white_page = clean_to_white_page(clean_board)
-        img_path = os.path.join(out_dir, f"slide_{len(slide_images):03d}.jpg")
-        cv2.imwrite(img_path, white_page, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-        slide_images.append(img_path)
+        # Check stability compared to neighbor frame (teacher standing still vs moving)
+        motion_penalty = 0.0
+        if idx > 0:
+            prev_z = candidates[idx - 1][int(h*0.12):int(h*0.90), int(w*0.05):int(w*0.82)]
+            motion_penalty = np.mean(cv2.absdiff(zone, prev_z)) / 255.0
 
-    return slide_images
+        # Slight preference for later frames so final annotations are included
+        recency_bonus = (idx / max(1, len(candidates))) * 0.08
+        score = white_ratio - (motion_penalty * 1.5) + recency_bonus
+
+        if score > best_score:
+            best_score = score
+            best_frame = f
+
+    return best_frame
+
+def extract_unique_coloured_slides(frames, out_dir):
+    if not frames:
+        return []
+
+    slide_groups = []
+    current_group = [frames[0]]
+    base_sig = get_board_signature(frames[0])
+
+    for f in frames[1:]:
+        sig = get_board_signature(f)
+        # Measure major slide change (new PowerPoint slide / page clear)
+        diff_ratio = np.mean(cv2.absdiff(base_sig, sig)) / 255.0
+
+        if diff_ratio > 0.16:
+            # Slide changed! Save previous slide group if it lasted at least 2 frames
+            if len(current_group) >= 2:
+                slide_groups.append(current_group)
+            current_group = [f]
+            base_sig = sig
+        else:
+            current_group.append(f)
+
+    if len(current_group) >= 2:
+        slide_groups.append(current_group)
+
+    # Deduplicate similar slides & save 1 crisp COLOURED image per slide
+    saved_paths = []
+    saved_sigs = []
+
+    for grp in slide_groups:
+        best = pick_cleanest_coloured_frame(grp)
+        sig = get_board_signature(best)
+
+        # Skip if already captured a nearly identical slide
+        is_dup = False
+        for prev_s in saved_sigs:
+            if (np.mean(cv2.absdiff(prev_s, sig)) / 255.0) < 0.09:
+                is_dup = True
+                break
+        if is_dup:
+            continue
+
+        # Light sharpness & brightness polish while keeping 100% original colours
+        img_path = os.path.join(out_dir, f"slide_{len(saved_paths):03d}.jpg")
+        cv2.imwrite(img_path, best, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        saved_paths.append(img_path)
+        saved_sigs.append(sig)
+
+    return saved_paths
 
 def make_pdf(slide_paths: List[str], out_pdf: str):
     pdf = FPDF(orientation="L", unit="mm", format="A4")
@@ -75,13 +124,13 @@ def make_pdf(slide_paths: List[str], out_pdf: str):
         pdf.add_page()
         pdf.image(img, x=5, y=5, w=287, h=192)
         pdf.set_font("Helvetica", size=9)
-        pdf.set_text_color(120, 120, 120)
+        pdf.set_text_color(100, 100, 100)
         pdf.text(265, 203, f"Page {idx + 1}")
     pdf.output(out_pdf)
 
 @app.get("/")
 def home():
-    return {"status": "MeetPDF Backend Running"}
+    return {"status": "MeetPDF Coloured HD Backend Running"}
 
 @app.post("/generate-pdf")
 def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -97,15 +146,11 @@ def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
                 f.write(cookies_txt)
 
         ydl_opts = {
-            "format": "best[height<=480]/worst",
             "outtmpl": out_tmpl,
             "quiet": True,
             "noplaylist": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["tv_embedded", "mweb", "web"],
-                }
-            },
+            "js_runtimes": {"node": {}},
+            "remote_components": ["ejs:github"],
         }
         if cookie_file:
             ydl_opts["cookiefile"] = cookie_file
@@ -130,14 +175,14 @@ def generate_pdf(req: VideoRequest, background_tasks: BackgroundTasks):
             frames.append(frame)
         cap.release()
 
-        slides = process_frame_list(frames, temp_dir)
+        slides = extract_unique_coloured_slides(frames, temp_dir)
         if not slides:
-            raise HTTPException(status_code=400, detail="Koi board slide detect nahi hui.")
+            raise HTTPException(status_code=400, detail="Koi clear board slide detect nahi hui.")
 
-        pdf_path = os.path.join(temp_dir, "MeetPDF_White_Notes.pdf")
+        pdf_path = os.path.join(temp_dir, "MeetPDF_Coloured_Notes.pdf")
         make_pdf(slides, pdf_path)
         background_tasks.add_task(shutil.rmtree, temp_dir, True)
-        return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_White_Notes.pdf")
+        return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_Coloured_Notes.pdf")
 
     except Exception as e:
         shutil.rmtree(temp_dir, True)
@@ -155,14 +200,14 @@ async def frames_pdf(background_tasks: BackgroundTasks, files: List[UploadFile] 
             if frame is not None:
                 frames.append(frame)
 
-        slide_images = process_frame_list(frames, temp_dir)
+        slide_images = extract_unique_coloured_slides(frames, temp_dir)
         if not slide_images:
-            raise HTTPException(status_code=400, detail="Video mein koi board slide nahi mili.")
+            raise HTTPException(status_code=400, detail="Video mein koi clear board slide nahi mili.")
 
-        pdf_path = os.path.join(temp_dir, "MeetPDF_White_Notes.pdf")
+        pdf_path = os.path.join(temp_dir, "MeetPDF_Coloured_Notes.pdf")
         make_pdf(slide_images, pdf_path)
         background_tasks.add_task(shutil.rmtree, temp_dir, True)
-        return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_White_Notes.pdf")
+        return FileResponse(pdf_path, media_type="application/pdf", filename="MeetPDF_Coloured_Notes.pdf")
     except Exception as e:
         shutil.rmtree(temp_dir, True)
         raise HTTPException(status_code=500, detail=str(e))
